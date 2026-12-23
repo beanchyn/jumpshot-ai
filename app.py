@@ -23,6 +23,8 @@ import cv2
 import numpy as np
 import streamlit as st
 
+from shooter_lock import ShooterLock, create_multi_pose, detect_multi
+
 ROOT = Path(__file__).resolve().parent
 PROJECT = ROOT / "jumpshot"
 sys.path.insert(0, str(PROJECT))
@@ -112,9 +114,14 @@ def phase_report(phase_data, observed):
 
 class ShotAnalyzer:
     """One stateful pose model and original shot detector per analysis."""
-    def __init__(self, shared):
+    def __init__(self, shared, *, shooter_seed=None, fps=30):
         model_ready(shared)
-        self.pose = landmarker.create_landmarker()
+        self.lock = ShooterLock(shooter_seed) if shooter_seed is not None else None
+        self.pose = (create_multi_pose(landmarker.MODEL_PATH) if self.lock
+                     else landmarker.create_landmarker())
+        self.fps = fps
+        self.last_timestamp = -1
+        self.skipped_frames = 0
         self.detector = ShotPhaseDetector()
         self.phase_data = {}
         self.observed = set()
@@ -126,10 +133,17 @@ class ShotAnalyzer:
 
     def process(self, frame):
         h, w = frame.shape[:2]
-        result = landmarker.detect(self.pose, frame)
-        if result.pose_landmarks:
+        if self.lock is not None:
+            time_s = self.frames / self.fps
+            timestamp = max(self.last_timestamp + 1, round(time_s * 1000))
+            self.last_timestamp = timestamp
+            poses = [] if self.lock.expired else detect_multi(self.pose, frame, timestamp)
+            points = self.lock.select(poses, frame, time_s)
+        else:
+            result = landmarker.detect(self.pose, frame)
+            points = result.pose_landmarks[0] if result.pose_landmarks else None
+        if points is not None:
             self.pose_frames += 1
-            points = result.pose_landmarks[0]
             phase = self.detector.update(points, w, h)
             angles = analyze_frame(points, w, h)
             draw_landmarks(frame, points, w, h)
@@ -157,8 +171,10 @@ class ShotAnalyzer:
                 self.shots += 1
             self.previous_phase = phase
         else:
-            cv2.putText(frame, "No pose detected", (10, 30), cv2.FONT_HERSHEY_SIMPLEX,
-                        .7, (255, 255, 255), 2)
+            self.skipped_frames += 1
+            status = self.lock.status if self.lock else "No pose detected"
+            cv2.putText(frame, status, (10, 30), cv2.FONT_HERSHEY_SIMPLEX,
+                        .5, (255, 255, 255), 2)
         self.last_frame = frame.copy()
         self.frames += 1
         return frame
@@ -175,6 +191,9 @@ class ShotAnalyzer:
             "metric_hits": copy.deepcopy(self.metric_hits),
             "fps": fps, "duration": duration, "limited": limited,
             "source": source, "coach": None,
+            "shooter_lock": self.lock is not None,
+            "skipped_frames": self.skipped_frames,
+            "tracking_status": self.lock.status if self.lock else None,
         }
 
     def close(self):
@@ -220,7 +239,7 @@ def encode_playback(raw_path, final_path):
         logger.exception("Annotated playback encoding failed")
         return None
 
-def measure(video_bytes, suffix, progress):
+def measure(video_bytes, suffix, progress, *, shooter_seed=None):
     if len(video_bytes) > MAX_BYTES:
         raise ValueError("Choose a video under 25 MB.")
     shared = resources()
@@ -242,7 +261,7 @@ def measure(video_bytes, suffix, progress):
         analyzer, writer = None, None
         encoder_failed = False
         try:
-            analyzer = ShotAnalyzer(shared)
+            analyzer = ShotAnalyzer(shared, shooter_seed=shooter_seed, fps=fps)
             while analyzer.frames < frame_limit:
                 ok, frame = capture.read()
                 if not ok:
@@ -613,6 +632,62 @@ def inject_styles():
         """, unsafe_allow_html=True
     )
 
+def first_video_frame(video_bytes, suffix):
+    """Read one preview frame without retaining the uploaded video on disk."""
+    with tempfile.TemporaryDirectory(prefix="jumpshot_preview_") as folder:
+        path = Path(folder) / ("preview" + suffix)
+        path.write_bytes(video_bytes)
+        capture = cv2.VideoCapture(str(path))
+        try:
+            ok, frame = capture.read()
+            return resize_frame(frame, 480) if ok else None
+        finally:
+            capture.release()
+
+
+def render_shooter_target(video_bytes, suffix, source, digest):
+    """Accessible selection via keyboard-operable, percentage-based sliders."""
+    mode = st.radio("Tracking mode", ["Shooter lock", "Single person (faster)"],
+                    help="Shooter lock is intended for clips with other people in view.",
+                    key="js_target_mode", horizontal=True)
+    if mode != "Shooter lock":
+        st.caption("Best when only the shooter is visible.")
+        return None, True
+    is_sample = source == "Try the sample"
+    st.caption("Place the marker on the shooter's upper chest in the first frame. "
+               "Uncertain matches will be skipped instead of analyzing another person.")
+    if is_sample:
+        st.caption("Sample: the starting marker is preset on the player in the blue jersey.")
+    # New video's marker resets to its own defaults. No global data cache.
+    if st.session_state.get("js_marker_digest") != digest:
+        st.session_state["js_marker_digest"] = digest
+        st.session_state["js_marker_x"] = 28 if is_sample else 50
+        st.session_state["js_marker_y"] = 49 if is_sample else 40
+        st.session_state["js_marker_preview"] = first_video_frame(video_bytes, suffix)
+    # Streamlit removes widget keys when a different mode hides those controls.
+    if "js_marker_x" not in st.session_state:
+        st.session_state["js_marker_x"] = 28 if is_sample else 50
+    if "js_marker_y" not in st.session_state:
+        st.session_state["js_marker_y"] = 49 if is_sample else 40
+    preview = st.session_state.get("js_marker_preview")
+    if preview is None:
+        st.warning("Could not read the first frame. Try a different video or Single person mode.")
+        return None, False
+    x, y = st.columns(2)
+    px = x.slider("Marker from left (%)", 0, 100, key="js_marker_x")
+    py = y.slider("Marker from top (%)", 0, 100, key="js_marker_y")
+    marked = preview.copy()
+    h, w = marked.shape[:2]
+    center = (min(w-1, round(px * w / 100)), min(h-1, round(py * h / 100)))
+    cv2.circle(marked, center, 12, (0, 0, 0), 4, cv2.LINE_AA)
+    cv2.circle(marked, center, 12, (86, 155, 255), 2, cv2.LINE_AA)
+    cv2.drawMarker(marked, center, (255, 255, 255), cv2.MARKER_CROSS, 12, 2)
+    st.image(cv2.cvtColor(marked, cv2.COLOR_BGR2RGB),
+             caption=f"Starting target: {px}% from left, {py}% from top.", width=min(320, w))
+    st.caption("Crowded clips can take longer. Keep the whole shooter in view for complete measurements.")
+    return (px / 100, py / 100), True
+
+
 def render_input():
     """Present one clear source at a time; return bytes only for a valid file."""
     with st.container(key="js_input"):
@@ -650,7 +725,14 @@ def render_input():
                     st.video(video_bytes, format="video/webm" if suffix == ".webm" else "video/mp4")
             else:
                 st.caption("This format can be analyzed, but browser preview may not be supported.")
-        key_id = hashlib.sha256(video_bytes).hexdigest() if valid else None
+        digest = hashlib.sha256(video_bytes).hexdigest() if valid else None
+        shooter_seed, target_ready = None, False
+        if valid:
+            if source == "Try the sample":
+                st.caption("Sample footage: Steph Curry Slow Motion Shooting Compilation — Scot Shot Basketball. "
+                           "This close-up does not show the entire lower body.")
+            shooter_seed, target_ready = render_shooter_target(video_bytes, suffix, source, digest)
+        key_id = (digest, shooter_seed) if valid and target_ready else None
         saved = st.session_state.get("analysis")
         if saved and saved[0] != key_id:
             # Only one video's result is held in this session.
@@ -658,14 +740,14 @@ def render_input():
             saved = None
         analyze = st.button(
             "Analyze my shot" if not saved else "Analyze again",
-            type="primary", width="stretch", disabled=not valid,
+            type="primary", width="stretch", disabled=not (valid and target_ready),
             key="js_analyze",
         )
         st.caption(
             "Video files are temporarily processed on the server. Temporary files are "
             "deleted after analysis; results remain in this app session."
         )
-        if analyze and valid:
+        if analyze and valid and target_ready:
             lock = resources()["analysis_slot"]
             if not lock.acquire(blocking=False):
                 st.info("The analyzer is busy. Please try again shortly.")
@@ -676,6 +758,7 @@ def render_input():
                     result = measure(
                         video_bytes, suffix,
                         lambda value, text: bar.progress(value, text=text),
+                        shooter_seed=shooter_seed,
                     )
                     result["coach"] = None
                     st.session_state["analysis"] = (key_id, result)
@@ -699,6 +782,7 @@ def render_guide():
         st.header("Get a clean read")
         st.markdown(
             "**Camera angle**\n\nFilm from the side with your entire body, including your feet and shooting hand, in frame.\n\n"
+            "**Crowded footage**\n\nUse Shooter lock and mark the shooter's upper chest in the opening frame. Use Single person mode for solo clips.\n\n"
             "**One complete shot**\n\nInclude your setup, knee dip, release, and follow-through. Avoid cuts and slow motion.\n\n"
             "**Shooting hand**\n\nThe current detector is tuned for right-handed shots."
         )
@@ -717,8 +801,9 @@ def render_results(result):
     detected_phases = result.get("observed", set(result["measurements"]) | set(result["feedback"]))
     with st.container(key="js_metrics"):
         a, b, c = st.columns(3)
-        a.metric("Pose detected", f"{coverage:.0f}%",
-                 help="Share of analyzed frames that contain a detected person.")
+        a.metric("Shooter tracked" if result.get("shooter_lock") else "Pose detected", f"{coverage:.0f}%",
+                 help="Share of frames accepted by the shooter lock." if result.get("shooter_lock")
+                 else "Share of analyzed frames that contain a detected person.")
         b.metric("Phases observed", f"{sum(phase in detected_phases for phase in PHASES)}/5",
                  help="Shot phases with reported measurements or feedback; this is not a form score.")
         c.metric("Completed sequences", str(result["shots"]),
@@ -728,8 +813,14 @@ def render_results(result):
     if result["limited"]:
         st.info("The live session reached its 60-second limit." if source == "webcam"
                 else "Only the supported analysis window was processed (at most 15 seconds or 900 frames).")
+    if result.get("shooter_lock") and result.get("skipped_frames"):
+        st.info(f'{result["skipped_frames"]:,} frames skipped because a reliable shooter match was unavailable. '
+                "Skipped frames do not contribute to angles or coaching.")
+    if result.get("shooter_lock") and result.get("tracking_status", "").startswith(("Shooter lost", "Shooter not found")):
+        st.warning("The tracker stopped accepting poses after losing the selected player. "
+                   "Try a better starting marker or a clip with fewer obstructions.")
     if not result["pose_frames"]:
-        st.warning("No pose was detected. Try a well-lit, full-body side-view clip.")
+        st.warning("No pose was accepted. Adjust the starting marker or try a well-lit, full-body side-view clip.")
     elif not detected_phases:
         st.warning("Pose was detected, but no shot phases were identified. Include the complete shooting motion.")
 
