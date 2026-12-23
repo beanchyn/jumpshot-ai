@@ -1,10 +1,13 @@
 # JumpShot AI — portfolio web demo
 
-This is the redesigned browser demo for your existing repository, not a replacement for the original desktop app. If you already extracted the earlier web add-on, replace only its updated files (app.py, requirements.txt, .streamlit/config.toml and DEPLOY_WEB.md); do not replace your original jumpshot directory.
+This is the redesigned browser demo for your existing repository, not a replacement for the original desktop app. If your Streamlit demo is already deployed, replace only the files included in this update (app.py, requirements.txt, and DEPLOY_WEB.md). Do not replace your original jumpshot directory or change the Python 3.11 deployment.
 
 ## What's improved
 
 - Dark sports-analysis interface, responsive cards and readable native controls.
+- Browser webcam mode with live annotated pose tracking via WebRTC.
+- H.264 annotated video encoded and checked before playback; inline Blob-backed player for typical clips, plus download and tracked-frame alternatives.
+- Phase feedback uses valid measurements from each observed phase and reports missing joints separately.
 - Clear source selection, optional preview and processing progress.
 - Annotated video, phase breakdown, readable coverage statistics and downloadable CSV.
 - Optional coaching runs separately using already-computed measurements.
@@ -50,7 +53,7 @@ python -m streamlit run app.py
 
 Install FFmpeg separately on Windows and make sure it is on PATH if you want browser-compatible annotated playback. Otherwise the app still provides a final frame and measurements. The first analysis downloads the same heavy MediaPipe model used by your original project.
 
-Test with a short MP4, check the phase summary and overlay, then test with a clip where no pose is visible. The browser app uses the existing detector, benchmark and drawing code; it intentionally does not save session history to a shared server file. It analyzes video uploads instead of direct webcam streaming. The original desktop program remains unchanged.
+Test with a short MP4, check the phase summary and overlay, then test with a clip where no pose is visible. The browser app uses the existing detector, benchmark and drawing code; it intentionally does not save session history to a shared server file. It supports uploads and live browser webcam tracking. Webcam sessions are not recorded; the final annotated frame and measurements are retained in the session. The original desktop program remains unchanged.
 
 ## 3. Commit and push
 
@@ -87,10 +90,25 @@ GEMINI_MODEL = "YOUR_AVAILABLE_MODEL_ID"
 
 Never put a real API key into a public commit or share it in a portfolio link. The app only sends numeric phase measurements if the visitor clicks Get AI coaching after successful analysis. It reuses those measurements rather than analyzing the clip again. It has a simple in-process cap of 10 requests per hour, but it resets on app restart; use provider-side limits and monitor costs before enabling it publicly. To keep the demo free of API costs, leave the two settings absent.
 
-## 6. Portfolio links
+## 6. Live browser camera
+
+After pushing the updates, select Live camera, click Start in the video component and allow browser camera access. Position the camera so the shooting hand and feet are in frame. Stop the camera after a shot and review its measurements; a session is capped at 60 seconds.
+
+The WebRTC transport uses a STUN server by default. Some networks and Streamlit Community Cloud deployments also require a TURN relay. If the video stays on Connecting, create a TURN key using a provider such as Cloudflare Realtime TURN and configure the two server-side values below in Streamlit Secrets; never commit them to Git. Review provider usage limits and pricing before enabling. Streamlit-webrtc obtains short-lived browser connection credentials.
+
+```toml
+CLOUDFLARE_TURN_KEY_ID = "your-turn-key-id"
+CLOUDFLARE_TURN_KEY_API_TOKEN = "your-turn-key-api-token"
+```
+
+Provider documentation: https://developers.cloudflare.com/realtime/turn/
+
+If a TURN provider is configured, WebRTC traffic can be relayed through that provider. Audio is disabled. You can still use upload/sample mode without a TURN service.
+
+## 7. Portfolio links
 
 Link the real deployed URL as "Try Live Demo" and keep the GitHub repo as "View Source". The Streamlit address is assigned after successful deployment.
 
 ## Verification status
 
-The web add-on was written against the repository's observed Python module interfaces. Python syntax, archive contents and isolated UI state-flow tests were checked, but the full live layout and end-to-end computer vision app have not been executed in this environment because the repository could not be cloned and the required third-party Python packages were unavailable. Real video and deployment testing are required before sharing the public link.
+The web add-on was written against the repository's observed Python module interfaces. Python syntax, archive contents, isolated reporting and UI state-flow tests, and FFmpeg encoding were checked. The live WebRTC connection and original MediaPipe inference require testing in the deployed application; hosted network traversal may require a TURN relay.

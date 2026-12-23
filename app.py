@@ -1,10 +1,13 @@
 """Browser interface for Brandon Chyn's existing JumpShot AI project."""
 from __future__ import annotations
 
+import base64
+import copy
 import csv
 import io
 import hashlib
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -31,7 +34,6 @@ from shot.phase_detector import ShotPhaseDetector
 from shot import feedback
 from display.overlay import (
     draw_landmarks, draw_angle_label, draw_phase_banner, draw_feedback,
-    collect_feedback_summary,
 )
 
 # The original feedback module reads the benchmark relative to the working
@@ -58,9 +60,9 @@ def resources():
             "analysis_slot": threading.BoundedSemaphore(1),
             "coach_lock": threading.Lock(), "coach_calls": []}
 
-def model_ready():
+def model_ready(shared):
     path = Path(tempfile.gettempdir()) / "jumpshot_models" / "pose_landmarker_heavy.task"
-    with resources()["model_lock"]:
+    with shared["model_lock"]:
         path.parent.mkdir(parents=True, exist_ok=True)
         if not path.is_file() or path.stat().st_size == 0:
             temporary = path.with_suffix(".download")
@@ -71,10 +73,157 @@ def model_ready():
                 temporary.unlink(missing_ok=True)
         landmarker.MODEL_PATH = str(path)
 
+# The same original functions are called by uploads and webcam frames.
+# Only reporting, video transport, and resource management are web-specific.
+NEEDED = {"setup": "foot_stagger", "dip": "knee_angle",
+          "drive": "elbow_angle", "release": "elbow_angle"}
+MISSING = {
+    "setup": "Feet not visible — keep both feet and your full stance in frame.",
+    "dip": "Knee angle unavailable — include your hip, knee and ankle in frame.",
+    "drive": "Elbow angle unavailable — show your shooting shoulder, elbow and wrist during the drive.",
+    "release": "Elbow angle unavailable — keep the shooting arm visible through full extension.",
+}
+MAX_LIVE_SECONDS = 60
+MAX_INLINE_BYTES = 15 * 1024 * 1024
+logger = logging.getLogger(__name__)
+
+def rule_messages(angles, phase):
+    needed = NEEDED.get(phase)
+    if needed and needed not in angles:
+        return [(MISSING[phase], (180, 180, 180))]
+    return feedback.generate_feedback(angles, phase)
+
+def phase_report(phase_data, observed):
+    """Report the existing coaching rules using valid phase measurements.
+
+    Visibility warnings are shown only when the required measurement is absent
+    from the entire detected phase, not because they occurred frequently.
+    """
+    messages = {}
+    for phase in PHASES:
+        if phase not in observed:
+            continue
+        data = phase_data.get(phase, {})
+        rows = rule_messages(data, phase)
+        text = " ".join(message for message, _ in rows)
+        if text:
+            messages[phase] = text
+    return messages
+
+class ShotAnalyzer:
+    """One stateful pose model and original shot detector per analysis."""
+    def __init__(self, shared):
+        model_ready(shared)
+        self.pose = landmarker.create_landmarker()
+        self.detector = ShotPhaseDetector()
+        self.phase_data = {}
+        self.observed = set()
+        self.phase_frames = {}
+        self.metric_hits = {}
+        self.frames = self.pose_frames = self.shots = 0
+        self.previous_phase = "idle"
+        self.last_frame = None
+
+    def process(self, frame):
+        h, w = frame.shape[:2]
+        result = landmarker.detect(self.pose, frame)
+        if result.pose_landmarks:
+            self.pose_frames += 1
+            points = result.pose_landmarks[0]
+            phase = self.detector.update(points, w, h)
+            angles = analyze_frame(points, w, h)
+            draw_landmarks(frame, points, w, h)
+            for joint in ("elbow", "knee"):
+                if joint + "_angle" in angles and joint + "_pos" in angles:
+                    value = float(angles[joint + "_angle"])
+                    if math.isfinite(value):
+                        draw_angle_label(frame, value, angles[joint + "_pos"])
+            draw_phase_banner(frame, phase)
+            clean = {key: float(val) for key, val in angles.items()
+                     if isinstance(val, (int, float, np.number)) and math.isfinite(float(val))}
+            draw_feedback(frame, rule_messages(clean, phase))
+            if phase in PHASES:
+                self.observed.add(phase)
+                self.phase_frames[phase] = self.phase_frames.get(phase, 0) + 1
+                hit = self.metric_hits.setdefault(phase, {})
+                if clean:
+                    stored = self.phase_data.setdefault(phase, {})
+                    for key, val in clean.items():
+                        hit[key] = hit.get(key, 0) + 1
+                        # Exactly the desktop app's original running aggregation.
+                        previous = stored.get(key)
+                        stored[key] = round((previous + val) / 2, 1) if previous is not None else val
+            if phase == "follow_through" and self.previous_phase != phase:
+                self.shots += 1
+            self.previous_phase = phase
+        else:
+            cv2.putText(frame, "No pose detected", (10, 30), cv2.FONT_HERSHEY_SIMPLEX,
+                        .7, (255, 255, 255), 2)
+        self.last_frame = frame.copy()
+        self.frames += 1
+        return frame
+
+    def summary(self, *, fps, duration, video=None, limited=False, source="video"):
+        if self.frames == 0:
+            return None
+        return {
+            "frame": cv2.cvtColor(self.last_frame, cv2.COLOR_BGR2RGB),
+            "video": video, "frames": self.frames, "pose_frames": self.pose_frames,
+            "shots": self.shots, "measurements": copy.deepcopy(self.phase_data),
+            "observed": set(self.observed), "feedback": phase_report(self.phase_data, self.observed),
+            "phase_frames": dict(self.phase_frames),
+            "metric_hits": copy.deepcopy(self.metric_hits),
+            "fps": fps, "duration": duration, "limited": limited,
+            "source": source, "coach": None,
+        }
+
+    def close(self):
+        if self.pose is not None:
+            try:
+                self.pose.close()
+            finally:
+                self.pose = None
+
+def resize_frame(frame, max_dimension):
+    h, w = frame.shape[:2]
+    scale = min(1, max_dimension / max(w, h))
+    size = (max(2, int(w * scale) // 2 * 2), max(2, int(h * scale) // 2 * 2))
+    return cv2.resize(frame, size) if (w, h) != size else frame
+
+def encode_playback(raw_path, final_path):
+    """Create H.264 video and verify it has a video stream before serving."""
+    if not shutil.which("ffmpeg"):
+        logger.warning("ffmpeg is unavailable; annotated playback cannot be encoded")
+        return None
+    try:
+        subprocess.run([
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+            "-i", str(raw_path), "-map", "0:v:0", "-an", "-c:v", "libx264",
+            "-pix_fmt", "yuv420p", "-preset", "fast", "-crf", "23",
+            "-movflags", "+faststart", str(final_path),
+        ], capture_output=True, check=True, timeout=90)
+        if final_path.stat().st_size <= 0:
+            return None
+        if shutil.which("ffprobe"):
+            probe = subprocess.run([
+                "ffprobe", "-v", "error", "-select_streams", "v:0",
+                "-show_entries", "stream=codec_name,pix_fmt:format=duration",
+                "-of", "json", str(final_path),
+            ], capture_output=True, check=True, timeout=15)
+            info = json.loads(probe.stdout)
+            stream = info.get("streams", [{}])[0]
+            if stream.get("codec_name") != "h264" or float(info["format"]["duration"]) <= 0:
+                logger.warning("Invalid annotated video metadata")
+                return None
+        return final_path.read_bytes()
+    except (subprocess.SubprocessError, OSError, ValueError, KeyError, IndexError):
+        logger.exception("Annotated playback encoding failed")
+        return None
+
 def measure(video_bytes, suffix, progress):
     if len(video_bytes) > MAX_BYTES:
         raise ValueError("Choose a video under 25 MB.")
-    model_ready()
+    shared = resources()
     with tempfile.TemporaryDirectory(prefix="jumpshot_") as folder:
         folder = Path(folder)
         input_path = folder / ("input" + suffix)
@@ -90,108 +239,240 @@ def measure(video_bytes, suffix, progress):
         frame_limit = min(MAX_FRAMES, max(1, int(MAX_SECONDS * fps)))
         reported_count = capture.get(cv2.CAP_PROP_FRAME_COUNT)
         target = min(frame_limit, int(reported_count)) if math.isfinite(reported_count) and reported_count > 0 else frame_limit
-        detector = ShotPhaseDetector()
-        # Match the desktop app's original running phase aggregation.
-        phase_data = {}
-        log = []
-        writer = None
-        pose = None
-        frame_count = 0
-        pose_frames = 0
-        shots = 0
-        previous_phase = "idle"
-        last_frame = None
+        analyzer, writer = None, None
+        encoder_failed = False
         try:
-            pose = landmarker.create_landmarker()
-            while frame_count < frame_limit:
+            analyzer = ShotAnalyzer(shared)
+            while analyzer.frames < frame_limit:
                 ok, frame = capture.read()
                 if not ok:
                     break
+                frame = resize_frame(frame, 960)
                 h, w = frame.shape[:2]
-                scale = min(1, 960 / max(w, h))
-                dimensions = (max(2, int(w * scale) // 2 * 2), max(2, int(h * scale) // 2 * 2))
-                if writer is None:
-                    output_size = dimensions
+                if writer is None and not encoder_failed:
+                    output_size = (w, h)
                     writer = cv2.VideoWriter(str(raw_path), cv2.VideoWriter_fourcc(*"mp4v"), fps, output_size)
                     if not writer.isOpened():
-                        raise RuntimeError("The video encoder could not start.")
-                frame = cv2.resize(frame, output_size)
-                h, w = frame.shape[:2]
-                result = landmarker.detect(pose, frame)
-                if result.pose_landmarks:
-                    pose_frames += 1
-                    points = result.pose_landmarks[0]
-                    phase = detector.update(points, w, h)
-                    angles = analyze_frame(points, w, h)
-                    draw_landmarks(frame, points, w, h)
-                    for joint in ("elbow", "knee"):
-                        if joint + "_angle" in angles and joint + "_pos" in angles:
-                            value = float(angles[joint + "_angle"])
-                            if math.isfinite(value):
-                                draw_angle_label(frame, value, angles[joint + "_pos"])
-                    draw_phase_banner(frame, phase)
-                    clean = {key: float(val) for key, val in angles.items()
-                             if isinstance(val, (int, float, np.number)) and math.isfinite(float(val))}
-                    # Missing/occluded elbow landmarks can cause the original
-                    # release rule to raise KeyError; report the missing data.
-                    if phase == "release" and "elbow_angle" not in clean:
-                        messages = [("Shooting arm not visible", (128, 128, 128))]
-                    else:
-                        messages = feedback.generate_feedback(clean, phase)
-                    draw_feedback(frame, messages)
-                    log.extend((phase, text) for text, _ in messages if phase != "idle")
-                    if phase != "idle":
-                        if clean:
-                            if phase not in phase_data:
-                                phase_data[phase] = dict(clean)
-                            else:
-                                for key, val in clean.items():
-                                    previous = phase_data[phase].get(key)
-                                    phase_data[phase][key] = (
-                                        round((previous + val) / 2, 1)
-                                        if previous is not None else val
-                                    )
-                    if phase == "follow_through" and previous_phase != phase:
-                        shots += 1
-                    previous_phase = phase
-                else:
-                    cv2.putText(frame, "No pose detected", (10, 30), cv2.FONT_HERSHEY_SIMPLEX,
-                                .7, (255, 255, 255), 2)
-                writer.write(frame)
-                last_frame = frame
-                frame_count += 1
-                if frame_count % 12 == 0:
-                    progress(min(.94, frame_count / max(1, target) * .94),
-                             f"Analyzing frame {frame_count}...")
+                        writer.release()
+                        writer, encoder_failed = None, True
+                if writer is not None and (w, h) != output_size:
+                    frame = cv2.resize(frame, output_size)
+                annotated = analyzer.process(frame)
+                if writer is not None:
+                    writer.write(annotated)
+                if analyzer.frames % 12 == 0:
+                    progress(min(.94, analyzer.frames / max(1, target) * .94),
+                             f"Analyzing frame {analyzer.frames}…")
         finally:
             capture.release()
             if writer is not None:
                 writer.release()
-            if pose is not None:
-                pose.close()
-        if frame_count == 0:
+            if analyzer is not None:
+                analyzer.close()
+        if analyzer is None or not analyzer.frames:
             raise ValueError("No readable video frames were found.")
-        progress(.96, "Preparing annotated playback...")
-        browser_video = None
-        if shutil.which("ffmpeg"):
+        progress(.96, "Preparing annotated playback…")
+        browser_video = encode_playback(raw_path, final_path) if writer is not None else None
+        return analyzer.summary(fps=fps, duration=analyzer.frames / fps,
+                                video=browser_video, limited=analyzer.frames >= frame_limit)
+
+class LiveSession:
+    """Thread-safe webcam state; WebRTC callbacks never call Streamlit."""
+    def __init__(self, shared):
+        self.shared = shared
+        self.lock = threading.RLock()
+        self.analyzer = None
+        self.acquired = False
+        self.active = False
+        self.finished = False
+        self.status = "Ready"
+        self.started = None
+        self.run_id = 0
+        self.last_summary = None
+        self.last_duration = 0
+
+    def _end(self, status, limited=False):
+        try:
+            if self.analyzer is not None:
+                duration = max(.001, time.monotonic() - self.started)
+                self.last_duration = duration
+                self.last_summary = self.analyzer.summary(
+                    fps=self.analyzer.frames / duration,
+                    duration=duration, limited=limited, source="webcam")
+                self.analyzer.close()
+        finally:
+            self.analyzer = None
+            if self.acquired:
+                self.shared["analysis_slot"].release()
+                self.acquired = False
+            self.active = False
+            self.finished = True
+            self.status = status
+
+    def ended(self):
+        with self.lock:
+            if self.active:
+                self._end("Camera session ended")
+            # A fresh media track may start when the visitor presses Start again.
+            self.finished = False
+
+    def leave_mode(self):
+        with self.lock:
+            if self.active:
+                self._end("Camera session ended")
+            self.finished = True
+
+    def process_image(self, image):
+        with self.lock:
+            if self.finished:
+                cv2.putText(image, "Stop and restart for a new session", (10, 30),
+                            cv2.FONT_HERSHEY_SIMPLEX, .55, (255, 255, 255), 2)
+                return image
+            if not self.active:
+                if not self.shared["analysis_slot"].acquire(blocking=False):
+                    self.status = "Analyzer busy. Stop and restart shortly."
+                    cv2.putText(image, "Analyzer busy - retry shortly", (10, 30),
+                                cv2.FONT_HERSHEY_SIMPLEX, .6, (255, 255, 255), 2)
+                    self.finished = True
+                    return image
+                self.acquired = True
+                self.started = time.monotonic()
+                self.run_id += 1
+                self.last_summary = None
+                try:
+                    self.analyzer = ShotAnalyzer(self.shared)
+                    self.active = True
+                    self.status = "Tracking"
+                except Exception:
+                    logger.exception("Webcam pose model could not start")
+                    self._end("Camera analysis failed. Try restarting.")
+                    return image
+            if time.monotonic() - self.started >= MAX_LIVE_SECONDS:
+                self._end("60-second session complete", limited=True)
+                cv2.putText(image, "Session complete - press Stop", (10, 30),
+                            cv2.FONT_HERSHEY_SIMPLEX, .6, (255, 255, 255), 2)
+                return image
             try:
-                subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
-                                "-i", str(raw_path), "-an", "-c:v", "libx264",
-                                "-pix_fmt", "yuv420p", "-preset", "fast",
-                                "-movflags", "+faststart", str(final_path)],
-                               capture_output=True, check=True, timeout=90)
-                browser_video = final_path.read_bytes()
-            except (subprocess.SubprocessError, OSError):
-                pass
-        # Convert only the final preview to RGB. Every video frame still goes
-        # through the original pose detector and angle functions.
-        return {"frame": cv2.cvtColor(last_frame, cv2.COLOR_BGR2RGB),
-                "video": browser_video,
-                "frames": frame_count, "pose_frames": pose_frames,
-                "shots": shots, "measurements": phase_data,
-                "feedback": collect_feedback_summary(log),
-                "limited": frame_count >= frame_limit,
-                "fps": fps}
+                return self.analyzer.process(resize_frame(image, 640))
+            except Exception:
+                logger.exception("Webcam frame analysis failed")
+                self._end("Camera analysis stopped due to an error")
+                return image
+
+    def frame_callback(self, frame):
+        import av
+        image = self.process_image(frame.to_ndarray(format="bgr24"))
+        processed = av.VideoFrame.from_ndarray(image, format="bgr24")
+        processed.pts = frame.pts
+        processed.time_base = frame.time_base
+        return processed
+
+    def snapshot(self):
+        with self.lock:
+            if self.analyzer is not None and self.analyzer.frames:
+                duration = max(.001, time.monotonic() - self.started)
+                return self.run_id, self.analyzer.summary(
+                    fps=self.analyzer.frames / duration,
+                    duration=duration, source="webcam")
+            return self.run_id, self.last_summary
+
+def configured_ice_servers():
+    # A provided TURN relay is optional. Otherwise webrtc-streamer uses
+    # provider-issued temporary credentials if configured by the app owner.
+    value = os.getenv("WEBRTC_ICE_SERVERS_JSON")
+    if value:
+        try:
+            servers = json.loads(value)
+            if isinstance(servers, list) and servers:
+                return {"iceServers": servers}
+        except ValueError:
+            logger.warning("Invalid WEBRTC_ICE_SERVERS_JSON")
+    if os.getenv("CLOUDFLARE_TURN_KEY_ID") and os.getenv("CLOUDFLARE_TURN_KEY_API_TOKEN"):
+        return None  # Allow streamlit-webrtc to retrieve temporary TURN credentials.
+    return {"iceServers": [{"urls": ["stun:stun.l.google.com:19302"]}]}
+
+def render_live_input():
+    # Lazy import keeps upload mode usable even if a WebRTC import fails.
+    try:
+        from streamlit_webrtc import webrtc_streamer, WebRtcMode
+    except ImportError:
+        st.error("Live camera dependencies are unavailable. Video uploads still work.")
+        return None
+    with st.container(key="js_input"):
+        st.header("Live camera")
+        st.write("Press Start, grant camera permission, and step back so your entire body is visible.")
+        st.caption("Camera video is streamed to this server for pose analysis; audio is disabled and the live session is not recorded. A final tracked frame and measurements are retained in your session.")
+        if "js_live" not in st.session_state:
+            st.session_state["js_live"] = LiveSession(resources())
+        live = st.session_state["js_live"]
+        rtc = configured_ice_servers()
+        options = {"rtc_configuration": rtc} if rtc else {}
+        ctx = webrtc_streamer(
+            key="js_webrtc",
+            mode=WebRtcMode.SENDRECV,
+            video_frame_callback=live.frame_callback,
+            on_video_ended=live.ended,
+            media_stream_constraints={
+                "video": {"width": {"ideal": 640}, "height": {"ideal": 480},
+                          "frameRate": {"ideal": 24, "max": 30}},
+                "audio": False,
+            },
+            async_processing=True,
+            **options,
+        )
+        st.caption("Live tracking uses the existing MediaPipe model. Stop after one shot to review your report. Sessions are capped at 60 seconds.")
+        if rtc and not os.getenv("WEBRTC_ICE_SERVERS_JSON"):
+            st.caption("If the camera stays on Connecting, a TURN relay may be needed on this hosted network. Upload mode remains available.")
+        if ctx.state.playing:
+            st.info("Stop the camera or choose Review measurements to capture your current report.")
+            review = st.button("Review measurements", type="primary", width="stretch", key="js_live_review")
+            if not review:
+                saved = st.session_state.get("js_live_report")
+                # A coaching or download rerun must not make a reviewed report disappear.
+                return saved[1] if saved and saved[0][0] == live.run_id else None
+        run_id, result = live.snapshot()
+        if not ctx.state.playing:
+            st.caption(live.status)
+        if not result:
+            return None
+        result_key = (run_id, result["frames"])
+        saved = st.session_state.get("js_live_report")
+        if not saved or saved[0] != result_key:
+            st.session_state["js_live_report"] = (result_key, result)
+        return st.session_state["js_live_report"][1]
+
+def show_playback(video, *, frame):
+    """Blob-backed player avoids dependence on Streamlit media file URLs."""
+    if not video:
+        return False
+    if len(video) > MAX_INLINE_BYTES:
+        # Avoid an excessively large WebSocket message; use native player.
+        st.video(video, format="video/mp4")
+        return True
+    # The only interpolated string is base64 data produced from the encoded
+    # video, not user-provided markup/filenames. All script is static.
+    encoded = base64.b64encode(video).decode("ascii")
+    height = 420 if frame.shape[0] > frame.shape[1] else 330
+    html = """<!doctype html><html><head><meta charset="utf-8">
+<style>html,body{margin:0;background:transparent;color:#e9edf3;font:14px system-ui}video{width:100%;height:calc(100vh - 32px);max-height:100%;background:#101720;border-radius:9px;object-fit:contain}#status{margin:3px 0}</style>
+</head><body><video id="clip" controls playsinline preload="metadata" aria-label="Annotated basketball shot playback"></video>
+<p id="status" role="status">Loading annotated video…</p>
+<script>
+const video=document.getElementById("clip"), status=document.getElementById("status");
+const bytes=Uint8Array.from(atob(""" + json.dumps(encoded) + """),c=>c.charCodeAt(0));
+const url=URL.createObjectURL(new Blob([bytes],{type:"video/mp4"}));
+video.addEventListener("loadedmetadata",()=>{status.textContent="";});
+video.addEventListener("error",()=>{status.textContent="Playback unavailable. Download the MP4 below or view the tracked frame.";});
+window.addEventListener("pagehide",()=>URL.revokeObjectURL(url),{once:true});
+video.src=url;
+</script></body></html>"""
+    # Streamlit >= 1.56 provides iframe; support older installed versions too.
+    if hasattr(st, "iframe"):
+        st.iframe(html, height=height)
+    else:
+        from streamlit.components.v1 import html as iframe_html
+        iframe_html(html, height=height, scrolling=False)
+    return True
 
 def ai_coach(measurements):
     """Optional, explicit opt-in. Requests send measurements, not video."""
@@ -216,6 +497,7 @@ def ai_coach(measurements):
         response = client.models.generate_content(model=model, contents=prompt)
         return (response.text or "").strip() or "AI coaching returned no text. Your measured feedback is still available."
     except Exception:
+        logger.exception("Gemini coaching failed")
         return "AI coaching is currently unavailable. Your measured feedback is still available."
 
 PHASE_LABELS = {
@@ -422,16 +704,17 @@ def render_guide():
         )
         st.divider()
         st.markdown("**Supported video**")
-        st.caption("MP4, MOV, AVI or WebM · Up to 25 MB · First 15 seconds")
+        st.caption("MP4, MOV, AVI or WebM · Up to 25 MB · First 15 seconds. Live camera sessions up to 60 seconds.")
         st.markdown("**What you’ll receive**")
-        st.write("An annotated clip, measured joint angles, phase-level feedback, and a CSV report.")
+        st.write("Live tracking or annotated playback, measured joint angles, coaching feedback, and a CSV report.")
 
 def render_results(result):
     st.divider()
     st.header("Shot analysis")
-    st.caption("Measurements from your selected clip.")
+    source = result.get("source", "video")
+    st.caption("Measurements from your webcam session." if source == "webcam" else "Measurements from your selected clip.")
     coverage = 100 * result["pose_frames"] / max(1, result["frames"])
-    detected_phases = set(result["measurements"]) | set(result["feedback"])
+    detected_phases = result.get("observed", set(result["measurements"]) | set(result["feedback"]))
     with st.container(key="js_metrics"):
         a, b, c = st.columns(3)
         a.metric("Pose detected", f"{coverage:.0f}%",
@@ -440,28 +723,51 @@ def render_results(result):
                  help="Shot phases with reported measurements or feedback; this is not a form score.")
         c.metric("Completed sequences", str(result["shots"]),
                  help="Transitions into follow-through; not a count of made baskets.")
-        st.caption(f'{result["frames"]:,} frames analyzed · {result["frames"] / result["fps"]:.1f} seconds')
+        duration = result.get("duration", result["frames"] / max(.001, result["fps"]))
+        st.caption(f'{result["frames"]:,} frames analyzed · {duration:.1f} seconds')
     if result["limited"]:
-        st.info("Only the supported analysis window was processed (at most 15 seconds or 900 frames).")
+        st.info("The live session reached its 60-second limit." if source == "webcam"
+                else "Only the supported analysis window was processed (at most 15 seconds or 900 frames).")
     if not result["pose_frames"]:
         st.warning("No pose was detected. Try a well-lit, full-body side-view clip.")
     elif not detected_phases:
         st.warning("Pose was detected, but no shot phases were identified. Include the complete shooting motion.")
 
+    # Put real, measured coaching before technical detail. Missing joints are
+    # presented separately from feedback rather than treated as form mistakes.
+    usable = [phase for phase in PHASES if phase in detected_phases
+              and result["feedback"].get(phase)
+              and (phase not in NEEDED or NEEDED[phase] in result["measurements"].get(phase, {}))]
+    if usable:
+        with st.container(border=True):
+            st.subheader("Coaching feedback")
+            for phase in usable:
+                st.markdown(f"**{PHASE_LABELS[phase]}:** {result['feedback'][phase]}")
+    gaps = [PHASE_LABELS[phase] for phase in PHASES if phase in detected_phases and phase in NEEDED
+            and NEEDED[phase] not in result["measurements"].get(phase, {})]
+    if gaps:
+        st.warning("Some required joints were occluded or outside the frame during: "
+                   + ", ".join(gaps) + ". Those mechanics cannot be assessed reliably from this recording.")
+
     playback, text_feedback = st.columns([3, 2], gap="large")
     with playback:
         with st.container(key="js_playback"):
-            st.header("Annotated playback")
+            st.header("Tracked frame" if source == "webcam" else "Annotated playback")
             if result["video"]:
-                st.video(result["video"], format="video/mp4")
+                show_playback(result["video"], frame=result["frame"])
                 st.download_button(
                     "Download annotated video", result["video"], "jumpshot-analysis.mp4",
                     "video/mp4", width="stretch", on_click="ignore",
                 )
+                with st.expander("View last tracked frame"):
+                    st.image(result["frame"], caption="Last analyzed frame with pose overlay")
                 st.caption("No audio is included in the annotated video.")
             else:
                 st.image(result["frame"], caption="Last analyzed frame with pose overlay")
-                st.info("Video playback is unavailable, but you can still review the measured feedback.")
+                if source == "webcam":
+                    st.caption("Live camera sessions are not recorded; this is the last tracked frame.")
+                else:
+                    st.info("Video encoding was unavailable. You can still review the tracked frame and measured feedback.")
             st.caption("The phase breakdown provides a text version of the key measurements and feedback.")
 
     with text_feedback:
@@ -471,11 +777,15 @@ def render_results(result):
                 label = PHASE_LABELS[phase]
                 data = result["measurements"].get(phase, {})
                 message = result["feedback"].get(phase)
-                with st.expander(label, expanded=bool(data or message)):
-                    if not data and not message:
-                        st.caption("Not observed in this clip.")
+                with st.expander(label, expanded=phase in detected_phases):
+                    if phase not in detected_phases:
+                        st.caption("Not observed in this session.")
                     for metric, value in data.items():
                         st.markdown(f"**{metric_label(metric)}:** {metric_display(metric, value)}")
+                        hits = result.get("metric_hits", {}).get(phase, {}).get(metric)
+                        total = result.get("phase_frames", {}).get(phase)
+                        if hits is not None and total:
+                            st.caption(f"Measured in {hits} of {total} detected {label.lower()} frames.")
                     if message:
                         st.write(message)
             if detected_phases:
@@ -509,9 +819,20 @@ def render_app():
         st.subheader("Understand your shooting mechanics.")
         st.write("Review your pose, joint angles, and feedback from setup to follow-through using computer vision.")
     st.markdown("## Analyze a shot")
+    mode = st.radio("Analysis mode", ["Video upload / sample", "Live camera"],
+                    horizontal=True, key="js_mode")
     left, right = st.columns([3, 2], gap="large")
     with left:
-        result = render_input()
+        if mode == "Live camera":
+            result = render_live_input()
+        else:
+            live = st.session_state.get("js_live")
+            if live is not None:
+                live.leave_mode()
+                # The old component is removed; a later visit starts a new camera session.
+                st.session_state.pop("js_live", None)
+                st.session_state.pop("js_live_report", None)
+            result = render_input()
     with right:
         render_guide()
     if result is not None:
