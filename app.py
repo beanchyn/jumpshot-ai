@@ -11,6 +11,7 @@ import logging
 import math
 import os
 from pathlib import Path
+from html import escape
 import shutil
 import subprocess
 import sys
@@ -50,6 +51,7 @@ MAX_SECONDS = 15
 MAX_FRAMES = 900
 PHASES = ["setup", "dip", "drive", "release", "follow_through"]
 SAMPLE = PROJECT / "sample.mp4"
+SAMPLE_WEBM = PROJECT / "sample.webm"
 
 st.set_page_config(page_title="JumpShot AI | Shooting Form Analyzer",
                    page_icon="🏀", layout="wide")
@@ -460,32 +462,81 @@ def render_live_input():
             st.session_state["js_live_report"] = (result_key, result)
         return st.session_state["js_live_report"][1]
 
-def show_playback(video, *, frame):
-    """Blob-backed player avoids dependence on Streamlit media file URLs."""
+def show_playback(video, *, frame=None, mime="video/mp4",
+                  label="Annotated basketball shot playback", alternate=None,
+                  poster_bgr=None):
+    """Inline browser player avoids dependence on Streamlit media URLs.
+
+    Offer WebM when bundled, H.264 MP4 otherwise, and a data-URL fallback if
+    a browser rejects a Blob. Never interpolate untrusted markup or URLs.
+    """
     if not video:
         return False
+    if mime not in ("video/mp4", "video/webm"):
+        raise ValueError("Unsupported video preview format")
+    variants = [(mime, video)]
+    if alternate and len(video) + len(alternate) <= MAX_INLINE_BYTES:
+        variants.insert(0, ("video/webm", alternate))
     if len(video) > MAX_INLINE_BYTES:
-        # Avoid an excessively large WebSocket message; use native player.
-        st.video(video, format="video/mp4")
+        st.video(video, format=mime)
         return True
-    # The only interpolated string is base64 data produced from the encoded
-    # video, not user-provided markup/filenames. All script is static.
-    encoded = base64.b64encode(video).decode("ascii")
-    height = 420 if frame.shape[0] > frame.shape[1] else 330
+    formats = json.dumps([{"mime": kind, "data": base64.b64encode(data).decode("ascii")}
+                          for kind, data in variants])
+    poster_attr = ""
+    if poster_bgr is not None:
+        ok, jpeg = cv2.imencode(".jpg", poster_bgr, [cv2.IMWRITE_JPEG_QUALITY, 80])
+        if ok:
+            poster_attr = ' poster="data:image/jpeg;base64,' + base64.b64encode(jpeg.tobytes()).decode("ascii") + '"'
+    height = 440 if frame is not None and frame.shape[0] > frame.shape[1] else 350
     html = """<!doctype html><html><head><meta charset="utf-8">
-<style>html,body{margin:0;background:transparent;color:#e9edf3;font:14px system-ui}video{width:100%;height:calc(100vh - 32px);max-height:100%;background:#101720;border-radius:9px;object-fit:contain}#status{margin:3px 0}</style>
-</head><body><video id="clip" controls playsinline preload="metadata" aria-label="Annotated basketball shot playback"></video>
-<p id="status" role="status">Loading annotated video…</p>
+<style>
+html,body{margin:0;background:transparent;color:#e9edf3;font:14px system-ui}
+video{display:block;width:100%;height:calc(100vh - 52px);background:#101720;border-radius:9px;object-fit:contain}
+#status{margin:4px 0;line-height:1.35}
+</style>
+</head><body><video id="clip" controls playsinline preload="metadata" aria-label=""" + '"' + escape(label, quote=True) + '"' + poster_attr + """></video>
+<p id="status" role="status">Loading video preview…</p>
 <script>
 const video=document.getElementById("clip"), status=document.getElementById("status");
-const bytes=Uint8Array.from(atob(""" + json.dumps(encoded) + """),c=>c.charCodeAt(0));
-const url=URL.createObjectURL(new Blob([bytes],{type:"video/mp4"}));
-video.addEventListener("loadedmetadata",()=>{status.textContent="";});
-video.addEventListener("error",()=>{status.textContent="Playback unavailable. Download the MP4 below or view the tracked frame.";});
-window.addEventListener("pagehide",()=>URL.revokeObjectURL(url),{once:true});
-video.src=url;
+const formats=""" + formats + """;
+const sources=[...formats.map(item=>({...item,blob:true})),...formats.map(item=>({...item,blob:false}))];
+let index=0,currentUrl=null,timer=null,attempt=0,finished=false;
+function cleanup(){
+  clearTimeout(timer);
+  if(currentUrl){URL.revokeObjectURL(currentUrl);currentUrl=null;}
+}
+function next(){
+  if(finished) return;
+  cleanup();
+  if(index>=sources.length){
+    finished=true;
+    status.textContent="Playback unavailable. Download the video below or continue to analysis.";
+    return;
+  }
+  const item=sources[index++],id=++attempt;
+  status.textContent="Loading video…";
+  const fail=()=>{if(id===attempt&&!finished) next();};
+  video.onerror=fail;
+  video.onloadedmetadata=()=>{
+    if(id===attempt){clearTimeout(timer);status.textContent="";}
+  };
+  timer=setTimeout(()=>{
+    if(id===attempt&&video.readyState===0) fail();
+  },7000);
+  try {
+    if(item.blob){
+      const bytes=Uint8Array.from(atob(item.data),c=>c.charCodeAt(0));
+      currentUrl=URL.createObjectURL(new Blob([bytes],{type:item.mime}));
+      video.src=currentUrl;
+    }else{
+      video.src="data:"+item.mime+";base64,"+item.data;
+    }
+    video.load();
+  }catch(error){fail();}
+}
+window.addEventListener("pagehide",cleanup,{once:true});
+next();
 </script></body></html>"""
-    # Streamlit >= 1.56 provides iframe; support older installed versions too.
     if hasattr(st, "iframe"):
         st.iframe(html, height=height)
     else:
@@ -645,31 +696,40 @@ def first_video_frame(video_bytes, suffix):
             capture.release()
 
 
+def preview_frame(video_bytes, suffix, digest):
+    """Reuse only the current video's preview in the current session."""
+    if st.session_state.get("js_preview_digest") != digest:
+        st.session_state["js_preview_digest"] = digest
+        st.session_state["js_preview_frame"] = first_video_frame(video_bytes, suffix)
+    return st.session_state.get("js_preview_frame")
+
+
 def render_shooter_target(video_bytes, suffix, source, digest):
     """Accessible selection via keyboard-operable, percentage-based sliders."""
-    mode = st.radio("Tracking mode", ["Shooter lock", "Single person (faster)"],
+    is_sample = source == "Try the sample"
+    modes = ["Shooter lock", "Single person (faster)"]
+    mode = st.radio("Tracking mode", modes, index=1 if is_sample else 0,
                     help="Shooter lock is intended for clips with other people in view.",
-                    key="js_target_mode", horizontal=True)
+                    key="js_target_mode_sample" if is_sample else "js_target_mode_upload",
+                    horizontal=True)
     if mode != "Shooter lock":
         st.caption("Best when only the shooter is visible.")
         return None, True
-    is_sample = source == "Try the sample"
     st.caption("Place the marker on the shooter's upper chest in the first frame. "
                "Uncertain matches will be skipped instead of analyzing another person.")
     if is_sample:
-        st.caption("Sample: the starting marker is preset on the player in the blue jersey.")
+        st.caption("Sample: the starting marker is preset on the shooter's upper torso.")
     # New video's marker resets to its own defaults. No global data cache.
     if st.session_state.get("js_marker_digest") != digest:
         st.session_state["js_marker_digest"] = digest
-        st.session_state["js_marker_x"] = 28 if is_sample else 50
-        st.session_state["js_marker_y"] = 49 if is_sample else 40
-        st.session_state["js_marker_preview"] = first_video_frame(video_bytes, suffix)
+        st.session_state["js_marker_x"] = 33 if is_sample else 50
+        st.session_state["js_marker_y"] = 43 if is_sample else 40
     # Streamlit removes widget keys when a different mode hides those controls.
     if "js_marker_x" not in st.session_state:
-        st.session_state["js_marker_x"] = 28 if is_sample else 50
+        st.session_state["js_marker_x"] = 33 if is_sample else 50
     if "js_marker_y" not in st.session_state:
-        st.session_state["js_marker_y"] = 49 if is_sample else 40
-    preview = st.session_state.get("js_marker_preview")
+        st.session_state["js_marker_y"] = 43 if is_sample else 40
+    preview = preview_frame(video_bytes, suffix, digest)
     if preview is None:
         st.warning("Could not read the first frame. Try a different video or Single person mode.")
         return None, False
@@ -717,20 +777,30 @@ def render_input():
         valid = video_bytes is not None and 0 < len(video_bytes) <= MAX_BYTES
         if video_bytes is not None and not valid:
             st.error("Choose a nonempty video under 25 MB.")
+        digest = hashlib.sha256(video_bytes).hexdigest() if valid else None
+        is_sample = source == "Try the sample"
         if valid:
             st.text(name)
-            st.caption(f"{len(video_bytes) / (1024 * 1024):.1f} MB · Up to 15 seconds analyzed")
+            size_mb = len(video_bytes) / (1024 * 1024)
+            st.caption("2.2 seconds · Full-body left-wing shot" if is_sample
+                       else f"{size_mb:.1f} MB · Up to 15 seconds analyzed")
             if suffix in (".mp4", ".webm"):
-                with st.expander("Preview original video", expanded=False):
-                    st.video(video_bytes, format="video/webm" if suffix == ".webm" else "video/mp4")
+                with st.expander("Preview sample shot" if is_sample else "Preview original video", expanded=is_sample):
+                    still = preview_frame(video_bytes, suffix, digest)
+                    webm = SAMPLE_WEBM.read_bytes() if is_sample and SAMPLE_WEBM.is_file() else None
+                    show_playback(video_bytes, frame=still, poster_bgr=still,
+                                  mime="video/webm" if suffix == ".webm" else "video/mp4",
+                                  label="Original basketball shot preview", alternate=webm)
+                    if is_sample:
+                        st.download_button("Download sample video", video_bytes, "jumpshot-sample.mp4",
+                                           "video/mp4", width="stretch", on_click="ignore")
             else:
                 st.caption("This format can be analyzed, but browser preview may not be supported.")
-        digest = hashlib.sha256(video_bytes).hexdigest() if valid else None
         shooter_seed, target_ready = None, False
         if valid:
-            if source == "Try the sample":
-                st.caption("Sample footage: Steph Curry Slow Motion Shooting Compilation — Scot Shot Basketball. "
-                           "This close-up does not show the entire lower body.")
+            if is_sample:
+                st.caption("Sample practice footage supplied by Brandon Chyn. "
+                           "Trimmed to one shot with the full body in view.")
             shooter_seed, target_ready = render_shooter_target(video_bytes, suffix, source, digest)
         key_id = (digest, shooter_seed) if valid and target_ready else None
         saved = st.session_state.get("analysis")
@@ -845,7 +915,8 @@ def render_results(result):
         with st.container(key="js_playback"):
             st.header("Tracked frame" if source == "webcam" else "Annotated playback")
             if result["video"]:
-                show_playback(result["video"], frame=result["frame"])
+                show_playback(result["video"], frame=result["frame"],
+                              poster_bgr=cv2.cvtColor(result["frame"], cv2.COLOR_RGB2BGR))
                 st.download_button(
                     "Download annotated video", result["video"], "jumpshot-analysis.mp4",
                     "video/mp4", width="stretch", on_click="ignore",

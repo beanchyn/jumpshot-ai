@@ -1,51 +1,29 @@
-# JumpShot AI — Shooter Lock + sample
+# JumpShot AI — full-body sample and video preview update
 
-This update replaces the web entry point only and adds a web-only shooter association module. It leaves your original desktop program, pose angle calculations, phase detector, benchmark rules, coaching prompt, and live webcam implementation unchanged. No dependency changes are needed. Keep your deployed Python 3.11 environment.
+This is a follow-up to the Shooter Lock update. The original desktop application, joint-angle calculations, phase detector, benchmark feedback, coaching prompt, shooter lock implementation and webcam implementation remain unchanged. No new Python dependencies are needed. Keep using Python 3.11 on Streamlit.
+
+## What's included
+
+- `app.py`: sample preview opens by default and uses inline browser video data instead of Streamlit's standard video endpoint for small clips. Both Blob and data URL playback are tried; a poster and download option provide fallbacks. Annotated playback also uses the improved player.
+- `jumpshot/sample.mp4`: new 2.2-second full-body practice shot (source time approximately 16.0–18.17 seconds), cropped to remove unnecessary ceiling and floor, muted, kept at 30 fps with no speed change. H.264, 360×432, about 150 KB. This is the file that MediaPipe analyzes.
+- `jumpshot/sample.webm`: browser-compatible VP9 version of the same shot (about 87 KB); it is used as the preferred preview format, with MP4 as an alternative.
+- This updated guide.
+
+The sample defaults to Single person (faster) because the shooter is alone in view. It may still be analyzed using Shooter lock; the marker is preset on the upper torso. Crowded uploaded clips continue to default to Shooter lock. The shot is captured from an angled side/rear view, rather than a perfectly side-on camera, so some 2D joint measurements may still be imperfect. Original sample footage attribution/permission should be confirmed for public use.
 
 ## Install
 
-Extract the contents of this ZIP directly into the existing `jumpshot-ai-github` repository (the folder containing `.git` and `jumpshot/`). Allow the archive to replace `app.py`; merge, do not delete, the existing `jumpshot` folder.
-
-The update includes:
-- `app.py` — updated Streamlit UI and analysis integration.
-- `shooter_lock.py` — multi-pose detection and conservative subject association.
-- `jumpshot/sample.mp4` — your authorized 8.8-second sample (H.264, about 0.85 MB, muted).
-- `tests/test_web_shooter_lock.py` — six synthetic tests.
-- This guide.
-
-Run locally (with the same existing environment) if desired:
-
-```powershell
-python -m unittest discover -s tests -p test_web_shooter_lock.py
-python -m streamlit run app.py
-```
-
-Push from the repository root:
+Extract the ZIP into the root of your existing `jumpshot-ai-github` repository (the folder containing `.git` and `jumpshot/`). Replace the matching files, not the existing directory. Preserve the existing `shooter_lock.py`, requirements, packages.txt, original code and Streamlit settings from the prior update.
 
 ```powershell
 git status
-git add app.py shooter_lock.py jumpshot/sample.mp4 tests/test_web_shooter_lock.py TRACKING_UPDATE.md
-git commit -m "Add shooter lock tracking and sample demo"
+git add app.py jumpshot/sample.mp4 jumpshot/sample.webm TRACKING_UPDATE.md
+git commit -m "Improve sample clip and browser playback"
 git push origin main
 ```
 
-Streamlit Community Cloud should update the existing deployment automatically. Reboot the app from Streamlit if it does not refresh. No new deployment is required.
-
-## Try it
-
-1. Open Video upload / sample and select Try the sample.
-2. Leave Shooter lock selected. The marker is preset on the blue jersey in the sample's first frame. For other videos, adjust the two marker sliders so the marker sits on the shooter's upper chest.
-3. Click Analyze my shot. Check the tracking overlay, coverage, skipped frames, and measured feedback.
-4. For solo videos, Single person (faster) uses the original single-pose inference path. Live camera behavior is unchanged.
-
-The sample is a close-up from the supplied file named “Steph Curry Slow Motion Shooting Compilation — Scot Shot Basketball.” It is included with the user's permission to share. It demonstrates tracking in a crowded scene but does not show the shooter's feet clearly; it is not a full-body technique demonstration. A future full-body, normal-speed clip would be ideal for demonstrating all five phases and stance measurements.
-
-## How shooter lock works
-
-It uses the existing MediaPipe model, in VIDEO mode, with up to three pose candidates. It selects a candidate near the starting marker and follows upper-torso position, apparent scale, motion and clothing color. Ambiguous matches or missing poses are not passed to the original phase detector or angle equations. A loss lasting over 0.9 seconds ends the lock rather than automatically assigning the track to a different player; restart with a clearer clip or adjust the marker.
-
-This is a conservative heuristic, not guaranteed person re-identification. Same-colored clothing, overlapping players, abrupt shot changes, severe occlusion or missed landmarks can still cause errors, and stricter tracking can decrease coverage. Detecting multiple poses may cost more CPU than the solo mode.
+Streamlit Community Cloud should update the existing app. No new deployment is required. Refresh the page, choose Try the sample, and press Play, then Analyze my shot.
 
 ## Verification
 
-The new Python files compile. Six synthetic association tests passed, and a separate isolated integration test confirmed that the selected unmodified landmark list (not a background pose or rejected frame) reaches the original measurement logic. The bundled MP4 was checked with FFprobe. End-to-end MediaPipe inference, real pose association on the sample, browser playback, and deployment performance still need checking after the push. The sample's marker is set visually, not calibrated from a completed inference run.
+The trimmed clips were decoded successfully with FFmpeg; both have 66 frames at 30 fps and contain no audio. Python syntax and the six existing synthetic shooter-lock tests pass. An isolated player test verified the exact inline encoded video bytes, thumbnail markup, fallback order, metadata status and failure status. The actual browser playback on Streamlit and MediaPipe analysis of the new clip have not been tested end-to-end; test both after the push.
