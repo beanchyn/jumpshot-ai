@@ -1,0 +1,6 @@
+streamlit>=1.50,<2
+mediapipe==0.10.21
+opencv-contrib-python==4.11.0.86
+numpy==1.26.4
+google-genai>=1.0,<3
+python-dotenv>=1.0,<2

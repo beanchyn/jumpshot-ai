@@ -1,0 +1,526 @@
+"""Browser interface for Brandon Chyn's existing JumpShot AI project."""
+from __future__ import annotations
+
+import csv
+import io
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from urllib.request import urlretrieve
+
+import cv2
+import numpy as np
+import streamlit as st
+
+ROOT = Path(__file__).resolve().parent
+PROJECT = ROOT / "jumpshot"
+sys.path.insert(0, str(PROJECT))
+
+from config import MODEL_URL
+from pose import landmarker
+from pose.angles import analyze_frame
+from shot.phase_detector import ShotPhaseDetector
+from shot import feedback
+from display.overlay import (
+    draw_landmarks, draw_angle_label, draw_phase_banner, draw_feedback,
+    collect_feedback_summary,
+)
+
+# The original feedback module reads the benchmark relative to the working
+# directory. Explicitly locate it so this web entry point works from repo root.
+benchmark_path = PROJECT / "pro_benchmark.json"
+if benchmark_path.is_file():
+    with benchmark_path.open(encoding="utf-8") as source:
+        feedback.PRO_BENCHMARK = json.load(source)
+
+MAX_BYTES = 25 * 1024 * 1024
+MAX_SECONDS = 15
+MAX_FRAMES = 900
+PHASES = ["setup", "dip", "drive", "release", "follow_through"]
+SAMPLE = PROJECT / "sample.mp4"
+
+st.set_page_config(page_title="JumpShot AI | Shooting Form Analyzer",
+                   page_icon="🏀", layout="wide")
+
+@st.cache_resource
+def resources():
+    # Share only the download path and execution locks, never a user's video,
+    # the phase detector, or a MediaPipe instance.
+    return {"model_lock": threading.Lock(),
+            "analysis_slot": threading.BoundedSemaphore(1),
+            "coach_lock": threading.Lock(), "coach_calls": []}
+
+def model_ready():
+    path = Path(tempfile.gettempdir()) / "jumpshot_models" / "pose_landmarker_heavy.task"
+    with resources()["model_lock"]:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if not path.is_file() or path.stat().st_size == 0:
+            temporary = path.with_suffix(".download")
+            try:
+                urlretrieve(MODEL_URL, temporary)
+                temporary.replace(path)
+            finally:
+                temporary.unlink(missing_ok=True)
+        landmarker.MODEL_PATH = str(path)
+
+def measure(video_bytes, suffix, progress):
+    if len(video_bytes) > MAX_BYTES:
+        raise ValueError("Choose a video under 25 MB.")
+    model_ready()
+    with tempfile.TemporaryDirectory(prefix="jumpshot_") as folder:
+        folder = Path(folder)
+        input_path = folder / ("input" + suffix)
+        input_path.write_bytes(video_bytes)
+        raw_path = folder / "annotated_raw.mp4"
+        final_path = folder / "annotated.mp4"
+        capture = cv2.VideoCapture(str(input_path))
+        if not capture.isOpened():
+            capture.release()
+            raise ValueError("This video could not be opened. Try an MP4 (H.264).")
+        reported_fps = capture.get(cv2.CAP_PROP_FPS)
+        fps = float(reported_fps) if math.isfinite(reported_fps) and 1 <= reported_fps <= 120 else 30.0
+        frame_limit = min(MAX_FRAMES, max(1, int(MAX_SECONDS * fps)))
+        reported_count = capture.get(cv2.CAP_PROP_FRAME_COUNT)
+        target = min(frame_limit, int(reported_count)) if math.isfinite(reported_count) and reported_count > 0 else frame_limit
+        detector = ShotPhaseDetector()
+        # Match the desktop app's original running phase aggregation.
+        phase_data = {}
+        log = []
+        writer = None
+        pose = None
+        frame_count = 0
+        pose_frames = 0
+        shots = 0
+        previous_phase = "idle"
+        last_frame = None
+        try:
+            pose = landmarker.create_landmarker()
+            while frame_count < frame_limit:
+                ok, frame = capture.read()
+                if not ok:
+                    break
+                h, w = frame.shape[:2]
+                scale = min(1, 960 / max(w, h))
+                dimensions = (max(2, int(w * scale) // 2 * 2), max(2, int(h * scale) // 2 * 2))
+                if writer is None:
+                    output_size = dimensions
+                    writer = cv2.VideoWriter(str(raw_path), cv2.VideoWriter_fourcc(*"mp4v"), fps, output_size)
+                    if not writer.isOpened():
+                        raise RuntimeError("The video encoder could not start.")
+                frame = cv2.resize(frame, output_size)
+                h, w = frame.shape[:2]
+                result = landmarker.detect(pose, frame)
+                if result.pose_landmarks:
+                    pose_frames += 1
+                    points = result.pose_landmarks[0]
+                    phase = detector.update(points, w, h)
+                    angles = analyze_frame(points, w, h)
+                    draw_landmarks(frame, points, w, h)
+                    for joint in ("elbow", "knee"):
+                        if joint + "_angle" in angles and joint + "_pos" in angles:
+                            value = float(angles[joint + "_angle"])
+                            if math.isfinite(value):
+                                draw_angle_label(frame, value, angles[joint + "_pos"])
+                    draw_phase_banner(frame, phase)
+                    clean = {key: float(val) for key, val in angles.items()
+                             if isinstance(val, (int, float, np.number)) and math.isfinite(float(val))}
+                    # Missing/occluded elbow landmarks can cause the original
+                    # release rule to raise KeyError; report the missing data.
+                    if phase == "release" and "elbow_angle" not in clean:
+                        messages = [("Shooting arm not visible", (128, 128, 128))]
+                    else:
+                        messages = feedback.generate_feedback(clean, phase)
+                    draw_feedback(frame, messages)
+                    log.extend((phase, text) for text, _ in messages if phase != "idle")
+                    if phase != "idle":
+                        if clean:
+                            if phase not in phase_data:
+                                phase_data[phase] = dict(clean)
+                            else:
+                                for key, val in clean.items():
+                                    previous = phase_data[phase].get(key)
+                                    phase_data[phase][key] = (
+                                        round((previous + val) / 2, 1)
+                                        if previous is not None else val
+                                    )
+                    if phase == "follow_through" and previous_phase != phase:
+                        shots += 1
+                    previous_phase = phase
+                else:
+                    cv2.putText(frame, "No pose detected", (10, 30), cv2.FONT_HERSHEY_SIMPLEX,
+                                .7, (255, 255, 255), 2)
+                writer.write(frame)
+                last_frame = frame
+                frame_count += 1
+                if frame_count % 12 == 0:
+                    progress(min(.94, frame_count / max(1, target) * .94),
+                             f"Analyzing frame {frame_count}...")
+        finally:
+            capture.release()
+            if writer is not None:
+                writer.release()
+            if pose is not None:
+                pose.close()
+        if frame_count == 0:
+            raise ValueError("No readable video frames were found.")
+        progress(.96, "Preparing annotated playback...")
+        browser_video = None
+        if shutil.which("ffmpeg"):
+            try:
+                subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                                "-i", str(raw_path), "-an", "-c:v", "libx264",
+                                "-pix_fmt", "yuv420p", "-preset", "fast",
+                                "-movflags", "+faststart", str(final_path)],
+                               capture_output=True, check=True, timeout=90)
+                browser_video = final_path.read_bytes()
+            except (subprocess.SubprocessError, OSError):
+                pass
+        # Convert only the final preview to RGB. Every video frame still goes
+        # through the original pose detector and angle functions.
+        return {"frame": cv2.cvtColor(last_frame, cv2.COLOR_BGR2RGB),
+                "video": browser_video,
+                "frames": frame_count, "pose_frames": pose_frames,
+                "shots": shots, "measurements": phase_data,
+                "feedback": collect_feedback_summary(log),
+                "limited": frame_count >= frame_limit,
+                "fps": fps}
+
+def ai_coach(measurements):
+    """Optional, explicit opt-in. Requests send measurements, not video."""
+    key = os.getenv("GEMINI_API_KEY")
+    model = os.getenv("GEMINI_MODEL")
+    if not key or not model or not measurements:
+        return None
+    shared = resources()
+    with shared["coach_lock"]:
+        now = time.time()
+        recent = shared["coach_calls"]
+        recent[:] = [timestamp for timestamp in recent if now - timestamp < 3600]
+        if len(recent) >= 10:
+            return "AI coaching is temporarily at capacity. See the phase feedback below."
+        recent.append(now)
+    try:
+        from google import genai
+        client = genai.Client(api_key=key)
+        # Reuse Brandon's original coaching prompt rather than changing it.
+        from shot.llm_feedback import build_prompt
+        prompt = build_prompt(measurements)
+        response = client.models.generate_content(model=model, contents=prompt)
+        return (response.text or "").strip() or "AI coaching returned no text. Your measured feedback is still available."
+    except Exception:
+        return "AI coaching is currently unavailable. Your measured feedback is still available."
+
+PHASE_LABELS = {
+    "setup": "Setup",
+    "dip": "Dip",
+    "drive": "Drive",
+    "release": "Release",
+    "follow_through": "Follow-through",
+}
+METRIC_LABELS = {
+    "elbow_angle": "Elbow angle",
+    "knee_angle": "Knee angle",
+    "foot_stagger": "Foot stagger",
+}
+
+def metric_label(key):
+    return METRIC_LABELS.get(key, key.replace("_", " ").capitalize())
+
+def metric_display(key, value):
+    if "angle" in key:
+        return f"{value:.1f}°"
+    return f"{value:.3f} (normalized)"
+
+def report_csv(result):
+    """Create a text-first, accessible report without reprocessing video."""
+    output = io.StringIO(newline="")
+    writer = csv.writer(output)
+    writer.writerow(["Phase", "Metric", "Value", "Unit", "Feedback"])
+    for phase in PHASES:
+        metrics = result["measurements"].get(phase, {})
+        message = result["feedback"].get(phase, "")
+        if metrics:
+            for key, value in metrics.items():
+                writer.writerow([PHASE_LABELS[phase], metric_label(key), value,
+                                 "degrees" if "angle" in key else "normalized", message])
+        elif message:
+            writer.writerow([PHASE_LABELS[phase], "", "", "", message])
+    return output.getvalue().encode("utf-8-sig")
+
+def inject_styles():
+    # Theme sets all core widget colors; CSS is restricted to the app's own
+    # named containers for visual emphasis, not replacements for native controls.
+    st.markdown(
+        """
+        <style>
+        .st-key-js_hero {
+            background: radial-gradient(ellipse at 100% 5%, rgba(255, 142, 72, .13), transparent 62%);
+            border: 1px solid #344251;
+            border-left: 4px solid #FF9B56;
+            border-radius: 18px;
+            padding: clamp(1rem, 3vw, 2.25rem);
+        }
+        .st-key-js_hero h1 {
+            font-size: clamp(2.2rem, 5vw, 3.8rem) !important;
+            line-height: 1.07;
+            letter-spacing: -.045em;
+            margin-bottom: .15em;
+        }
+        .st-key-js_hero p { max-width: 62ch; line-height: 1.65; }
+        .st-key-js_input, .st-key-js_guide,
+        .st-key-js_playback, .st-key-js_feedback, .st-key-js_coach {
+            background: rgba(132, 151, 169, .055);
+            border: 1px solid #344251;
+            border-radius: 14px;
+            padding: 1.15rem;
+        }
+        .st-key-js_input h2, .st-key-js_guide h2,
+        .st-key-js_playback h2, .st-key-js_feedback h2,
+        .st-key-js_coach h2 {font-size: 1.25rem; letter-spacing: -.014em;}
+        .st-key-js_metrics {
+            background: rgba(132, 151, 169, .055);
+            border: 1px solid #344251;
+            border-radius: 14px;
+            padding: .85rem 1.15rem;
+        }
+        .st-key-js_metrics [data-testid="stMetricValue"] {
+            font-size: clamp(1.65rem, 2.7vw, 2.2rem);
+            font-variant-numeric: tabular-nums;
+        }
+        .st-key-js_metrics [data-testid="stMetricLabel"] {
+            white-space: normal;
+        }
+        .st-key-js_analyze button {
+            background: #FF9B56 !important;
+            color: #111B25 !important;
+            border: 1px solid #FFB27E !important;
+            font-weight: 700;
+            min-height: 3rem;
+        }
+        .st-key-js_analyze button:disabled {
+            background: #263441 !important;
+            color: #B6C2CE !important;
+            border-color: #415262 !important;
+        }
+        .st-key-js_input button:focus-visible,
+        .st-key-js_playback button:focus-visible,
+        .st-key-js_coach button:focus-visible {
+            outline: 3px solid #FFBB87 !important;
+            outline-offset: 3px !important;
+        }
+        .st-key-js_input video, .st-key-js_playback video {border-radius: 9px;}
+        @media (max-width: 640px) {
+            .st-key-js_input, .st-key-js_guide, .st-key-js_playback,
+            .st-key-js_feedback, .st-key-js_coach, .st-key-js_metrics {
+                padding: .85rem;
+            }
+        }
+        @media (prefers-reduced-motion: reduce) {
+            .st-key-js_input button, .st-key-js_playback button,
+            .st-key-js_coach button { transition: none !important; }
+        }
+        </style>
+        """, unsafe_allow_html=True
+    )
+
+def render_input():
+    """Present one clear source at a time; return bytes only for a valid file."""
+    with st.container(key="js_input"):
+        st.header("Your shot")
+        sample_available = SAMPLE.is_file() and 0 < SAMPLE.stat().st_size <= MAX_BYTES
+        source = "Upload a video"
+        if sample_available:
+            source = st.radio(
+                "Video source", ["Try the sample", "Upload a video"],
+                horizontal=True, key="js_source",
+            )
+        if source == "Try the sample":
+            video_bytes, suffix, name = SAMPLE.read_bytes(), ".mp4", "Sample shot"
+        else:
+            uploaded = st.file_uploader(
+                "Choose a basketball shot video", type=["mp4", "mov", "avi", "webm"],
+                help="Recommended: a 5–10 second MP4 recorded from the side.",
+                key="js_upload",
+            )
+            if uploaded is None:
+                video_bytes, suffix, name = None, ".mp4", ""
+            else:
+                video_bytes = uploaded.getvalue()
+                suffix = Path(uploaded.name).suffix.lower()
+                name = uploaded.name
+
+        valid = video_bytes is not None and 0 < len(video_bytes) <= MAX_BYTES
+        if video_bytes is not None and not valid:
+            st.error("Choose a nonempty video under 25 MB.")
+        if valid:
+            st.text(name)
+            st.caption(f"{len(video_bytes) / (1024 * 1024):.1f} MB · Up to 15 seconds analyzed")
+            if suffix in (".mp4", ".webm"):
+                with st.expander("Preview original video", expanded=False):
+                    st.video(video_bytes, format="video/webm" if suffix == ".webm" else "video/mp4")
+            else:
+                st.caption("This format can be analyzed, but browser preview may not be supported.")
+        key_id = hashlib.sha256(video_bytes).hexdigest() if valid else None
+        saved = st.session_state.get("analysis")
+        if saved and saved[0] != key_id:
+            # Only one video's result is held in this session.
+            st.session_state.pop("analysis", None)
+            saved = None
+        analyze = st.button(
+            "Analyze my shot" if not saved else "Analyze again",
+            type="primary", width="stretch", disabled=not valid,
+            key="js_analyze",
+        )
+        st.caption(
+            "Video files are temporarily processed on the server. Temporary files are "
+            "deleted after analysis; results remain in this app session."
+        )
+        if analyze and valid:
+            lock = resources()["analysis_slot"]
+            if not lock.acquire(blocking=False):
+                st.info("The analyzer is busy. Please try again shortly.")
+            else:
+                st.session_state.pop("analysis", None)
+                bar = st.progress(0, text="Loading pose detector…")
+                try:
+                    result = measure(
+                        video_bytes, suffix,
+                        lambda value, text: bar.progress(value, text=text),
+                    )
+                    result["coach"] = None
+                    st.session_state["analysis"] = (key_id, result)
+                    bar.progress(1.0, text="Analysis complete — your report is below.")
+                except ValueError as exc:
+                    bar.empty()
+                    st.error(str(exc))
+                except Exception:
+                    bar.empty()
+                    st.error("Analysis couldn’t finish. Try a shorter H.264 MP4.")
+                    # Preserve diagnostic details in deployment logs without exposing them in the UI.
+                    import logging
+                    logging.getLogger(__name__).exception("Video analysis failed")
+                finally:
+                    lock.release()
+        saved = st.session_state.get("analysis")
+        return saved[1] if saved and saved[0] == key_id else None
+
+def render_guide():
+    with st.container(key="js_guide"):
+        st.header("Get a clean read")
+        st.markdown(
+            "**Camera angle**\n\nFilm from the side with your entire body, including your feet and shooting hand, in frame.\n\n"
+            "**One complete shot**\n\nInclude your setup, knee dip, release, and follow-through. Avoid cuts and slow motion.\n\n"
+            "**Shooting hand**\n\nThe current detector is tuned for right-handed shots."
+        )
+        st.divider()
+        st.markdown("**Supported video**")
+        st.caption("MP4, MOV, AVI or WebM · Up to 25 MB · First 15 seconds")
+        st.markdown("**What you’ll receive**")
+        st.write("An annotated clip, measured joint angles, phase-level feedback, and a CSV report.")
+
+def render_results(result):
+    st.divider()
+    st.header("Shot analysis")
+    st.caption("Measurements from your selected clip.")
+    coverage = 100 * result["pose_frames"] / max(1, result["frames"])
+    detected_phases = set(result["measurements"]) | set(result["feedback"])
+    with st.container(key="js_metrics"):
+        a, b, c = st.columns(3)
+        a.metric("Pose detected", f"{coverage:.0f}%",
+                 help="Share of analyzed frames that contain a detected person.")
+        b.metric("Phases observed", f"{sum(phase in detected_phases for phase in PHASES)}/5",
+                 help="Shot phases with reported measurements or feedback; this is not a form score.")
+        c.metric("Completed sequences", str(result["shots"]),
+                 help="Transitions into follow-through; not a count of made baskets.")
+        st.caption(f'{result["frames"]:,} frames analyzed · {result["frames"] / result["fps"]:.1f} seconds')
+    if result["limited"]:
+        st.info("Only the supported analysis window was processed (at most 15 seconds or 900 frames).")
+    if not result["pose_frames"]:
+        st.warning("No pose was detected. Try a well-lit, full-body side-view clip.")
+    elif not detected_phases:
+        st.warning("Pose was detected, but no shot phases were identified. Include the complete shooting motion.")
+
+    playback, text_feedback = st.columns([3, 2], gap="large")
+    with playback:
+        with st.container(key="js_playback"):
+            st.header("Annotated playback")
+            if result["video"]:
+                st.video(result["video"], format="video/mp4")
+                st.download_button(
+                    "Download annotated video", result["video"], "jumpshot-analysis.mp4",
+                    "video/mp4", width="stretch", on_click="ignore",
+                )
+                st.caption("No audio is included in the annotated video.")
+            else:
+                st.image(result["frame"], caption="Last analyzed frame with pose overlay")
+                st.info("Video playback is unavailable, but you can still review the measured feedback.")
+            st.caption("The phase breakdown provides a text version of the key measurements and feedback.")
+
+    with text_feedback:
+        with st.container(key="js_feedback"):
+            st.header("Phase breakdown")
+            for phase in PHASES:
+                label = PHASE_LABELS[phase]
+                data = result["measurements"].get(phase, {})
+                message = result["feedback"].get(phase)
+                with st.expander(label, expanded=bool(data or message)):
+                    if not data and not message:
+                        st.caption("Not observed in this clip.")
+                    for metric, value in data.items():
+                        st.markdown(f"**{metric_label(metric)}:** {metric_display(metric, value)}")
+                    if message:
+                        st.write(message)
+            if detected_phases:
+                st.download_button(
+                    "Download measurement report (CSV)", report_csv(result),
+                    "jumpshot-measurements.csv", "text/csv",
+                    width="stretch", on_click="ignore",
+                )
+            st.caption("These are estimated 2D measurements, not a performance grade.")
+
+    if result["measurements"]:
+        with st.container(key="js_coach"):
+            st.header("AI coaching")
+            coaching_enabled = bool(os.getenv("GEMINI_API_KEY") and os.getenv("GEMINI_MODEL"))
+            if coaching_enabled:
+                st.caption("Optional: this sends the numerical phase measurements, not the video, to Gemini.")
+                if st.button("Get AI coaching" if not result.get("coach") else "Refresh coaching",
+                             key="js_generate_coach"):
+                    with st.spinner("Preparing coaching feedback…"):
+                        # Reuse the previously analyzed measurements, never rerun pose inference.
+                        result["coach"] = ai_coach(result["measurements"])
+                if result.get("coach"):
+                    st.write(result["coach"])
+            else:
+                st.caption("AI coaching isn’t enabled for this deployment. The phase feedback above works without an API key.")
+
+def render_app():
+    inject_styles()
+    with st.container(key="js_hero"):
+        st.title("JumpShot AI")
+        st.subheader("Understand your shooting mechanics.")
+        st.write("Review your pose, joint angles, and feedback from setup to follow-through using computer vision.")
+    st.markdown("## Analyze a shot")
+    left, right = st.columns([3, 2], gap="large")
+    with left:
+        result = render_input()
+    with right:
+        render_guide()
+    if result is not None:
+        render_results(result)
+    st.divider()
+    footer, link = st.columns([3, 1])
+    footer.caption("JumpShot AI · Built by Brandon Chyn")
+    link.link_button("View source", "https://github.com/beanchyn/jumpshot-ai",
+                     width="stretch")
+
+if __name__ == "__main__":
+    render_app()
