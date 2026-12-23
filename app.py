@@ -25,15 +25,19 @@ import numpy as np
 import streamlit as st
 
 from shooter_lock import ShooterLock, create_multi_pose, detect_multi
+from video_phase_timing import video_detector_type
 
 ROOT = Path(__file__).resolve().parent
 PROJECT = ROOT / "jumpshot"
 sys.path.insert(0, str(PROJECT))
 
+import config
 from config import MODEL_URL
 from pose import landmarker
-from pose.angles import analyze_frame
+from pose.angles import analyze_frame, calculate_angle
 from shot.phase_detector import ShotPhaseDetector
+
+VideoPhaseDetector = video_detector_type(ShotPhaseDetector, config)
 from shot import feedback
 from display.overlay import (
     draw_landmarks, draw_angle_label, draw_phase_banner, draw_feedback,
@@ -114,9 +118,46 @@ def phase_report(phase_data, observed):
             messages[phase] = text
     return messages
 
+TRACE_HEADER = [
+    "frame", "time_s", "phase", "hip_delta", "elbow_delta", "wrist_delta",
+    "detector_mean_knee_deg", "detector_elbow_deg", "wrist_minus_shoulder_y",
+    "measured_knee_deg", "measured_elbow_deg", "right_arm_min_visibility",
+    "right_leg_min_visibility", "confirmation_count",
+]
+
+
+def trace_frame(detector, points, phase, frame, fps, angles):
+    """Record numerical phase cues for diagnosis, without storing footage."""
+    def delta(history):
+        return round(float(history[-1] - history[0]), 6) if len(history) >= 2 else ""
+    def visibility(indices):
+        values = [getattr(points[i], "visibility", None) for i in indices]
+        return round(min(values), 4) if all(v is not None and math.isfinite(v) for v in values) else ""
+    shoulder, elbow, wrist = (points[i] for i in (12, 14, 16))
+    elbow_angle = calculate_angle([shoulder.x, shoulder.y], [elbow.x, elbow.y], [wrist.x, wrist.y])
+    knees = detector.knee_angle_history
+    return [
+        frame, round(frame / fps, 4), phase, delta(detector.hip_y_history),
+        delta(detector.elbow_y_history), delta(detector.wrist_y_history),
+        round(float(sum(knees)/len(knees)), 3) if knees else "",
+        round(float(elbow_angle), 3) if elbow_angle is not None else "",
+        round(float(wrist.y - shoulder.y), 6), angles.get("knee_angle", ""),
+        angles.get("elbow_angle", ""), visibility((12,14,16)),
+        visibility((24,26,28)), detector.candidate_count,
+    ]
+
+
+def phase_trace_csv(rows):
+    output = io.StringIO(newline="")
+    writer = csv.writer(output)
+    writer.writerow(TRACE_HEADER)
+    writer.writerows(rows)
+    return output.getvalue().encode("utf-8-sig")
+
+
 class ShotAnalyzer:
     """One stateful pose model and original shot detector per analysis."""
-    def __init__(self, shared, *, shooter_seed=None, fps=30):
+    def __init__(self, shared, *, shooter_seed=None, fps=30, video_timing=False, record_trace=False):
         model_ready(shared)
         self.lock = ShooterLock(shooter_seed) if shooter_seed is not None else None
         self.pose = (create_multi_pose(landmarker.MODEL_PATH) if self.lock
@@ -124,7 +165,9 @@ class ShotAnalyzer:
         self.fps = fps
         self.last_timestamp = -1
         self.skipped_frames = 0
-        self.detector = ShotPhaseDetector()
+        self.detector = VideoPhaseDetector(fps) if video_timing else ShotPhaseDetector()
+        self.video_timing = video_timing
+        self.trace = [] if record_trace else None
         self.phase_data = {}
         self.observed = set()
         self.phase_frames = {}
@@ -172,11 +215,20 @@ class ShotAnalyzer:
             if phase == "follow_through" and self.previous_phase != phase:
                 self.shots += 1
             self.previous_phase = phase
+            if self.trace is not None:
+                try:
+                    self.trace.append(trace_frame(self.detector, points, phase, self.frames, self.fps, clean))
+                except Exception:
+                    # Optional diagnostics must never interrupt the analysis.
+                    logger.debug("Could not record phase trace for frame %s", self.frames, exc_info=True)
+                    self.trace.append([self.frames, round(self.frames / self.fps, 4), phase] + [""] * 11)
         else:
             self.skipped_frames += 1
             status = self.lock.status if self.lock else "No pose detected"
             cv2.putText(frame, status, (10, 30), cv2.FONT_HERSHEY_SIMPLEX,
                         .5, (255, 255, 255), 2)
+            if self.trace is not None:
+                self.trace.append([self.frames, round(self.frames / self.fps, 4), "skipped"] + [""] * 11)
         self.last_frame = frame.copy()
         self.frames += 1
         return frame
@@ -196,6 +248,8 @@ class ShotAnalyzer:
             "shooter_lock": self.lock is not None,
             "skipped_frames": self.skipped_frames,
             "tracking_status": self.lock.status if self.lock else None,
+            "video_timing": self.video_timing,
+            "phase_trace": copy.deepcopy(self.trace),
         }
 
     def close(self):
@@ -241,7 +295,7 @@ def encode_playback(raw_path, final_path):
         logger.exception("Annotated playback encoding failed")
         return None
 
-def measure(video_bytes, suffix, progress, *, shooter_seed=None):
+def measure(video_bytes, suffix, progress, *, shooter_seed=None, video_timing=True):
     if len(video_bytes) > MAX_BYTES:
         raise ValueError("Choose a video under 25 MB.")
     shared = resources()
@@ -263,7 +317,8 @@ def measure(video_bytes, suffix, progress, *, shooter_seed=None):
         analyzer, writer = None, None
         encoder_failed = False
         try:
-            analyzer = ShotAnalyzer(shared, shooter_seed=shooter_seed, fps=fps)
+            analyzer = ShotAnalyzer(shared, shooter_seed=shooter_seed, fps=fps,
+                                    video_timing=video_timing, record_trace=True)
             while analyzer.frames < frame_limit:
                 ok, frame = capture.read()
                 if not ok:
@@ -802,7 +857,14 @@ def render_input():
                 st.caption("Sample practice footage supplied by Brandon Chyn. "
                            "Trimmed to one shot with the full body in view.")
             shooter_seed, target_ready = render_shooter_target(video_bytes, suffix, source, digest)
-        key_id = (digest, shooter_seed) if valid and target_ready else None
+        video_timing = True
+        if valid:
+            with st.expander("Phase detection settings"):
+                mode = st.radio("Phase timing", ["Video-aware (recommended)", "Original (strict)"],
+                                key="js_phase_timing", horizontal=True,
+                                help="Video-aware timing uses observable joint movement and shorter confirmation windows. Original retains the desktop detector's exact rules.")
+                video_timing = mode == "Video-aware (recommended)"
+        key_id = (digest, shooter_seed, video_timing) if valid and target_ready else None
         saved = st.session_state.get("analysis")
         if saved and saved[0] != key_id:
             # Only one video's result is held in this session.
@@ -828,7 +890,7 @@ def render_input():
                     result = measure(
                         video_bytes, suffix,
                         lambda value, text: bar.progress(value, text=text),
-                        shooter_seed=shooter_seed,
+                        shooter_seed=shooter_seed, video_timing=video_timing,
                     )
                     result["coach"] = None
                     st.session_state["analysis"] = (key_id, result)
@@ -869,6 +931,8 @@ def render_results(result):
     st.caption("Measurements from your webcam session." if source == "webcam" else "Measurements from your selected clip.")
     coverage = 100 * result["pose_frames"] / max(1, result["frames"])
     detected_phases = result.get("observed", set(result["measurements"]) | set(result["feedback"]))
+    if source != "webcam":
+        st.caption("Phase timing: " + ("Video-aware" if result.get("video_timing") else "Original (strict)"))
     with st.container(key="js_metrics"):
         a, b, c = st.columns(3)
         a.metric("Shooter tracked" if result.get("shooter_lock") else "Pose detected", f"{coverage:.0f}%",
@@ -893,6 +957,16 @@ def render_results(result):
         st.warning("No pose was accepted. Adjust the starting marker or try a well-lit, full-body side-view clip.")
     elif not detected_phases:
         st.warning("Pose was detected, but no shot phases were identified. Include the complete shooting motion.")
+    elif len(detected_phases.intersection(PHASES)) < len(PHASES):
+        missing = [PHASE_LABELS[p] for p in PHASES if p not in detected_phases]
+        st.warning("Incomplete phase sequence: " + ", ".join(missing)
+                   + " not recognized. Feedback is based only on detected phases; "
+                   "a stalled phase can include measurements from later motion.")
+    if result.get("phase_trace"):
+        with st.expander("Phase timing diagnostics"):
+            st.caption("Frame-by-frame motion signals and detected phases. The CSV contains numerical data, not video.")
+            st.download_button("Download phase trace (CSV)", phase_trace_csv(result["phase_trace"]),
+                               "jumpshot-phase-trace.csv", "text/csv", on_click="ignore")
 
     # Put real, measured coaching before technical detail. Missing joints are
     # presented separately from feedback rather than treated as form mistakes.
